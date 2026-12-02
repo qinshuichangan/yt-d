@@ -383,7 +383,7 @@ struct DownloaderView: View {
                                 .multilineTextAlignment(.leading)
                         }
                     }
-                    .disabled(manager.isBusy)
+                    // 下载中也能勾选（只有「下载选中的」按钮要等下载结束）
                 }
             } label: {
                 Text("选择要下载的视频（已选 \(manager.selectedIDs.count)/\(playlist.items.count)）")

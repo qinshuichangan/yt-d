@@ -63,7 +63,7 @@ targets:
         CFBundleDisplayName: 视频工具
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans]
-        CFBundleShortVersionString: "2.67"
+        CFBundleShortVersionString: "2.68"
         CFBundleVersion: "24"
         UILaunchScreen: {}
         CFBundleURLTypes:
