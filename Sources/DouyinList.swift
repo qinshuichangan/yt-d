@@ -3,9 +3,11 @@ import WebKit
 
 /// 抖音合集 / 主页的批量下载。
 ///
-/// 抖音网页版的列表接口要签名（a_bogus），App 自己算不出来，
-/// 所以在 App 里打开电脑版网页，让网页自己去请求，
-/// 再把网页收到的列表数据「抄」下来（同时从页面上的链接里找作品 ID 作为备用）。
+/// 抖音网页版的列表接口要签名（a_bogus），App 自己算不出来。
+/// 所以在 App 里打开电脑版网页，等网页自己的安全脚本加载好，
+/// 再在网页里面发列表请求——安全脚本会自动给请求签名。
+/// 一页一页往后翻，直到没有更多。
+/// 接口一直读不到时，退回到「自动往下翻网页 + 从页面链接里找作品」。
 /// 网页弹出登录或滑块验证时，用户可以直接在网页里处理。
 enum DouyinList {
     enum Kind {
@@ -16,6 +18,8 @@ enum DouyinList {
 
     struct Target: Identifiable {
         let kind: Kind
+        /// 合集 ID 或主页的 sec_uid
+        let key: String
         /// 电脑版网页地址
         let page: URL
         var id: String { page.absoluteString }
@@ -49,10 +53,10 @@ enum DouyinList {
         if query.contains(where: { $0.name == "modal_id" || $0.name == "vid" }) { return nil }
 
         if let mix = Web.firstMatch(path, "/(?:collection|mix/detail|share/mix/detail)/(\\d{6,})") {
-            return Target(kind: .mix, page: URL(string: "https://www.douyin.com/collection/\(mix)")!)
+            return Target(kind: .mix, key: mix, page: URL(string: "https://www.douyin.com/collection/\(mix)")!)
         }
         if let secUID = Web.firstMatch(path, "/(?:user|share/user)/([A-Za-z0-9_\\-]{20,})") {
-            return Target(kind: .user, page: URL(string: "https://www.douyin.com/user/\(secUID)")!)
+            return Target(kind: .user, key: secUID, page: URL(string: "https://www.douyin.com/user/\(secUID)")!)
         }
         return nil
     }
@@ -62,21 +66,24 @@ enum DouyinList {
     /// 一次接口返回的内容
     struct Page {
         var entries: [Entry] = []
-        var hasMore: Bool?
+        var hasMore = false
+        var nextCursor: String?
         var listTitle: String?
+        var statusCode: Int?
+        var statusMessage: String?
     }
 
     static func parse(_ body: String, kind: Kind) -> Page? {
         guard let data = body.data(using: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = json["aweme_list"] as? [[String: Any]] else { return nil }
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         var page = Page()
-        if let more = json["has_more"] as? Bool {
-            page.hasMore = more
-        } else if let more = json["has_more"] as? NSNumber {
-            page.hasMore = more.intValue != 0
-        }
-        for item in list {
+        page.statusCode = (json["status_code"] as? NSNumber)?.intValue
+        page.statusMessage = (json["status_msg"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        page.hasMore = ((json["has_more"] as? NSNumber)?.intValue ?? 0) != 0
+        let cursor = json[kind == .user ? "max_cursor" : "cursor"]
+        page.nextCursor = (cursor as? NSNumber)?.stringValue ?? (cursor as? String)
+
+        for item in (json["aweme_list"] as? [[String: Any]]) ?? [] {
             guard let id = (item["aweme_id"] as? String) ?? (item["aweme_id"] as? NSNumber)?.stringValue else { continue }
             let desc = (item["desc"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let images = item["images"] as? [Any]
@@ -95,24 +102,80 @@ enum DouyinList {
         }
         return page
     }
+
+    /// 在网页里请求一页列表（网页的安全脚本会自动加上签名）
+    static let requestScript = """
+    var path = kind === 'mix'
+      ? '/aweme/v1/web/mix/aweme/?device_platform=webapp&aid=6383&channel=channel_pc_web&mix_id=' + encodeURIComponent(key)
+        + '&cursor=' + cursor + '&count=20&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&platform=PC'
+      : '/aweme/v1/web/aweme/post/?device_platform=webapp&aid=6383&channel=channel_pc_web&sec_user_id=' + encodeURIComponent(key)
+        + '&max_cursor=' + cursor + '&locate_query=false&show_live_replay_strategy=1&need_time_list=1&time_list_query=0'
+        + '&whale_cut_token=&cut_version=1&count=18&publish_video_strategy_type=2&pc_client_type=1'
+        + '&version_code=290100&version_name=29.1.0&cookie_enabled=true&platform=PC';
+    return await new Promise(function (resolve) {
+      var x = new XMLHttpRequest();
+      x.open('GET', path, true);
+      x.withCredentials = true;
+      x.timeout = 20000;
+      x.onload = function () { resolve({ status: x.status, body: x.responseText || '', url: x.responseURL || '' }); };
+      x.onerror = function () { resolve({ status: -1, body: '', url: '' }); };
+      x.ontimeout = function () { resolve({ status: -2, body: '', url: '' }); };
+      x.send();
+    });
+    """
+
+    /// 备用：往下翻一页，并把页面上的作品链接交回来
+    static let scrollScript = """
+    (function (scroll) {
+      if (scroll) {
+        var best = document.scrollingElement || document.body, gap = best.scrollHeight - best.clientHeight;
+        var all = document.querySelectorAll('div, main, section, ul');
+        for (var i = 0; i < all.length; i++) {
+          var e = all[i], g = e.scrollHeight - e.clientHeight;
+          if (g > gap + 50) {
+            var s = getComputedStyle(e).overflowY;
+            if (s === 'auto' || s === 'scroll') { best = e; gap = g; }
+          }
+        }
+        best.scrollTop = best.scrollHeight;
+        window.scrollTo(0, document.body.scrollHeight);
+      }
+      var out = [], links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
+      for (var j = 0; j < links.length; j++) {
+        var m = (links[j].getAttribute('href') || '').match(/\\/(video|note)\\/(\\d{8,})/);
+        if (m) out.push({ id: m[2], note: m[1] === 'note', text: (links[j].innerText || '').slice(0, 120) });
+      }
+      return JSON.stringify(out);
+    })
+    """
 }
 
 // MARK: - 收集器
 
 @MainActor
 final class DouyinListCollector: ObservableObject {
+    enum Mode {
+        /// 在网页里直接请求列表接口（主要方法）
+        case api
+        /// 接口读不到：往下翻网页，从页面链接里找
+        case scroll
+    }
+
     let target: DouyinList.Target
 
     /// 接口里读到的（有标题，最可靠）
     @Published private(set) var entries: [DouyinList.Entry] = []
-    /// 页面链接里找到的（接口没抓到时备用）
+    /// 页面链接里找到的（接口读不到时备用）
     @Published private(set) var domEntries: [DouyinList.Entry] = []
     @Published private(set) var listTitle: String?
     @Published private(set) var finished = false
-    @Published var autoScroll = true
+    @Published private(set) var mode: Mode = .api
+    @Published var running = true
 
     private var seen = Set<String>()
     private var domSeen = Set<String>()
+    private(set) var cursor = "0"
+    private var failures = 0
 
     init(target: DouyinList.Target) {
         self.target = target
@@ -123,23 +186,53 @@ final class DouyinListCollector: ObservableObject {
     var videoCount: Int { result.filter { !$0.isImagePost }.count }
     var imageCount: Int { result.filter(\.isImagePost).count }
 
-    func receiveAPI(url: String, body: String) {
-        guard let page = DouyinList.parse(body, kind: target.kind) else { return }
+    /// 处理一次接口请求的结果
+    func receiveAPI(status: Int, body: String, url: String) {
+        let signed = url.contains("a_bogus")
+        guard let page = DouyinList.parse(body, kind: target.kind) else {
+            AppLog.add("抖音列表接口：HTTP \(status)，\(body.utf8.count) 字节，签名\(signed ? "有" : "无")，内容读不懂："
+                       + String(body.prefix(150)))
+            apiFailed()
+            return
+        }
+        var added = 0
         for entry in page.entries where seen.insert(entry.id).inserted {
             entries.append(entry)
+            added += 1
         }
         if listTitle == nil { listTitle = page.listTitle }
-        if page.hasMore == false {
-            finished = true
-            autoScroll = false
+        AppLog.add("抖音列表接口：HTTP \(status)，签名\(signed ? "有" : "无")，status_code \(page.statusCode.map(String.init) ?? "-")"
+                   + (page.statusMessage.map { "（\($0)）" } ?? "")
+                   + "，这页 \(page.entries.count) 个，新增 \(added)，共 \(entries.count)，has_more \(page.hasMore)")
+
+        if page.entries.isEmpty && entries.isEmpty {
+            apiFailed()
+            return
         }
-        AppLog.add("抖音列表：接口读到 \(page.entries.count) 个，共 \(entries.count) 个"
-                   + (page.hasMore == false ? "（已到底）" : ""))
+        failures = 0
+        if !page.hasMore || added == 0 {
+            finished = true
+            running = false
+        } else if let next = page.nextCursor, next != cursor {
+            cursor = next
+        } else {
+            finished = true
+            running = false
+        }
+    }
+
+    private func apiFailed() {
+        failures += 1
+        if failures >= 3 && entries.isEmpty {
+            AppLog.add("抖音列表：接口连续 \(failures) 次读不到，改为翻网页找链接")
+            mode = .scroll
+        }
     }
 
     func receiveDOM(_ json: String) {
         guard let data = json.data(using: .utf8),
               let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+        let before = domEntries.count
         for item in list {
             guard let id = item["id"] as? String, domSeen.insert(id).inserted else { continue }
             let text = (item["text"] as? String)?
@@ -149,6 +242,9 @@ final class DouyinListCollector: ObservableObject {
                 .first
             domEntries.append(DouyinList.Entry(id: id, title: text ?? "作品 \(id)",
                                                isImagePost: (item["note"] as? Bool) ?? false))
+        }
+        if mode == .scroll && domEntries.count != before {
+            AppLog.add("抖音列表：页面链接里找到 \(domEntries.count) 个")
         }
     }
 
@@ -207,7 +303,7 @@ struct DouyinListSheet: View {
             HStack {
                 if collector.finished {
                     Label("已全部读完", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
-                } else if collector.autoScroll {
+                } else if collector.running {
                     ProgressView().controlSize(.small)
                 }
                 Text("已读到 \(collector.videoCount) 个视频"
@@ -215,16 +311,14 @@ struct DouyinListSheet: View {
                     .font(.callout.bold())
                 Spacer()
                 if !collector.finished {
-                    Button(collector.autoScroll ? "暂停" : "继续往下翻") {
-                        collector.autoScroll.toggle()
+                    Button(collector.running ? "暂停" : "继续") {
+                        collector.running.toggle()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
-            Text(collector.finished
-                 ? "点右上角「完成」，回去勾选要下载的视频。"
-                 : "正在自动往下翻页读取。弹出登录框可以关掉；出现滑块验证就在网页里拖一下。读够了随时点「完成」。")
+            Text(hint)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -232,71 +326,19 @@ struct DouyinListSheet: View {
         .padding(.vertical, 10)
         .background(.bar)
     }
+
+    private var hint: String {
+        if collector.finished { return "点右上角「完成」，回去勾选要下载的视频。" }
+        if collector.mode == .scroll {
+            return "直接读列表失败了，正在翻网页找链接（可能不全、也可能混进推荐视频）。"
+                + "可以点网页右上角「登录」登录抖音，再点「取消」后重新粘贴链接试试。"
+        }
+        return "正在一页一页读取列表。出现滑块验证就在网页里拖一下；读够了随时点「完成」。"
+    }
 }
 
 private struct DouyinListWebView: UIViewRepresentable {
     @ObservedObject var collector: DouyinListCollector
-
-    /// 在网页自己的脚本运行之前装上：抄下列表接口的返回内容
-    private static let hookScript = """
-    (function () {
-      if (window.__dyHooked) return; window.__dyHooked = true;
-      var want = /\\/aweme\\/v1\\/web\\/(aweme\\/post|mix\\/aweme|series\\/aweme)\\//;
-      function send(u, t) {
-        try { if (typeof t === 'string' && t.length) window.webkit.messageHandlers.dyAPI.postMessage({ url: String(u), body: t }); } catch (e) {}
-      }
-      var of = window.fetch;
-      if (of) {
-        window.fetch = function (input, init) {
-          var u = typeof input === 'string' ? input : (input && input.url) || '';
-          return of.apply(this, arguments).then(function (r) {
-            if (want.test(u)) { try { r.clone().text().then(function (t) { send(u, t); }); } catch (e) {} }
-            return r;
-          });
-        };
-      }
-      var oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
-      XMLHttpRequest.prototype.open = function (m, u) { this.__dyu = String(u || ''); return oo.apply(this, arguments); };
-      XMLHttpRequest.prototype.send = function () {
-        var x = this;
-        if (want.test(x.__dyu || '')) {
-          x.addEventListener('load', function () {
-            try {
-              var t = (x.responseType === '' || x.responseType === 'text') ? x.responseText
-                    : (typeof x.response === 'string' ? x.response : JSON.stringify(x.response));
-              send(x.__dyu, t);
-            } catch (e) {}
-          });
-        }
-        return os.apply(this, arguments);
-      };
-    })();
-    """
-
-    /// 往下翻一页，并把页面上的作品链接交回来
-    private static let tickScript = """
-    (function (scroll) {
-      if (scroll) {
-        var best = document.scrollingElement || document.body, gap = best.scrollHeight - best.clientHeight;
-        var all = document.querySelectorAll('div, main, section, ul');
-        for (var i = 0; i < all.length; i++) {
-          var e = all[i], g = e.scrollHeight - e.clientHeight;
-          if (g > gap + 50) {
-            var s = getComputedStyle(e).overflowY;
-            if (s === 'auto' || s === 'scroll') { best = e; gap = g; }
-          }
-        }
-        best.scrollTop = best.scrollHeight;
-        window.scrollTo(0, document.body.scrollHeight);
-      }
-      var out = [], links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"]');
-      for (var j = 0; j < links.length; j++) {
-        var m = (links[j].getAttribute('href') || '').match(/\\/(video|note)\\/(\\d{8,})/);
-        if (m) out.push({ id: m[2], note: m[1] === 'note', text: (links[j].innerText || '').slice(0, 120) });
-      }
-      return JSON.stringify(out);
-    })
-    """
 
     func makeCoordinator() -> Coordinator { Coordinator(collector: collector) }
 
@@ -304,9 +346,6 @@ private struct DouyinListWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()  // 在这里登录过的话，下次还在
         config.defaultWebpagePreferences.preferredContentMode = .desktop
-        config.userContentController.addUserScript(
-            WKUserScript(source: Self.hookScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.userContentController.add(context.coordinator, name: "dyAPI")
 
         let view = WKWebView(frame: .zero, configuration: config)
         view.customUserAgent = DouyinList.desktopUserAgent
@@ -319,11 +358,10 @@ private struct DouyinListWebView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
         coordinator.stop()
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "dyAPI")
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKScriptMessageHandler {
+    final class Coordinator: NSObject {
         let collector: DouyinListCollector
         private weak var webView: WKWebView?
         private var ticker: Task<Void, Never>?
@@ -335,14 +373,11 @@ private struct DouyinListWebView: UIViewRepresentable {
         func start(_ view: WKWebView) {
             webView = view
             ticker = Task { @MainActor [weak self] in
-                // 先等网页加载出来
-                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                // 等网页和它的安全脚本加载好
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
                 while !Task.isCancelled {
                     guard let self, let view = self.webView else { break }
-                    let scroll = self.collector.autoScroll && !self.collector.finished
-                    if let json = try? await view.evaluateJavaScript("\(DouyinListWebView.tickScript)(\(scroll))") as? String {
-                        self.collector.receiveDOM(json)
-                    }
+                    await self.tick(view)
                     try? await Task.sleep(nanoseconds: 1_500_000_000)
                 }
             }
@@ -352,10 +387,32 @@ private struct DouyinListWebView: UIViewRepresentable {
             ticker?.cancel()
         }
 
-        func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard let dict = message.body as? [String: Any],
-                  let body = dict["body"] as? String else { return }
-            collector.receiveAPI(url: dict["url"] as? String ?? "", body: body)
+        private func tick(_ view: WKWebView) async {
+            let active = collector.running && !collector.finished
+            if active && collector.mode == .api {
+                do {
+                    let result = try await view.callAsyncJavaScript(
+                        DouyinList.requestScript,
+                        arguments: [
+                            "kind": collector.target.kind == .mix ? "mix" : "user",
+                            "key": collector.target.key,
+                            "cursor": collector.cursor,
+                        ],
+                        contentWorld: .page)
+                    let dict = result as? [String: Any] ?? [:]
+                    collector.receiveAPI(status: (dict["status"] as? NSNumber)?.intValue ?? 0,
+                                         body: dict["body"] as? String ?? "",
+                                         url: dict["url"] as? String ?? "")
+                } catch {
+                    AppLog.add("抖音列表：网页里请求出错：\(error.localizedDescription)")
+                    collector.receiveAPI(status: -3, body: "", url: "")
+                }
+            }
+            // 一直顺便看看页面上的链接（备用）；只有备用模式才往下翻
+            let scroll = active && collector.mode == .scroll
+            if let json = try? await view.evaluateJavaScript("\(DouyinList.scrollScript)(\(scroll))") as? String {
+                collector.receiveDOM(json)
+            }
         }
     }
 }
