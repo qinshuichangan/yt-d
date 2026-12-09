@@ -171,6 +171,9 @@ final class DouyinListCollector: ObservableObject {
     @Published private(set) var finished = false
     @Published private(set) var mode: Mode = .api
     @Published var running = true
+    /// 主页上显示的作品总数（读不全时提示登录用）
+    @Published private(set) var total: Int?
+    @Published private(set) var loggedIn = false
 
     private var seen = Set<String>()
     private var domSeen = Set<String>()
@@ -185,6 +188,34 @@ final class DouyinListCollector: ObservableObject {
     var result: [DouyinList.Entry] { entries.isEmpty ? domEntries : entries }
     var videoCount: Int { result.filter { !$0.isImagePost }.count }
     var imageCount: Int { result.filter(\.isImagePost).count }
+
+    /// 没读全（多半是没登录，抖音只给看第一页）
+    var incomplete: Bool {
+        guard finished, let total, !entries.isEmpty else { return false }
+        return entries.count < total
+    }
+
+    func setTotal(_ value: Int) {
+        guard value > 0, value != total else { return }
+        total = value
+        AppLog.add("抖音列表：主页显示作品 \(value) 个")
+    }
+
+    func setLoggedIn(_ value: Bool) {
+        guard value != loggedIn else { return }
+        loggedIn = value
+        AppLog.add("抖音列表：\(value ? "已登录抖音" : "未登录抖音")")
+    }
+
+    /// 登录后从头再读一遍（已经读到的保留，重复的不会再加）
+    func restart() {
+        cursor = "0"
+        failures = 0
+        mode = .api
+        finished = false
+        running = true
+        AppLog.add("抖音列表：重新读取")
+    }
 
     /// 处理一次接口请求的结果
     func receiveAPI(status: Int, body: String, url: String) {
@@ -210,7 +241,8 @@ final class DouyinListCollector: ObservableObject {
             return
         }
         failures = 0
-        if !page.hasMore || added == 0 {
+        // 重新读取时前面几页都是读过的（新增 0），只要还有下一页就继续
+        if !page.hasMore || page.entries.isEmpty {
             finished = true
             running = false
         } else if let next = page.nextCursor, next != cursor {
@@ -316,6 +348,10 @@ struct DouyinListSheet: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                } else if collector.incomplete || collector.mode == .scroll {
+                    Button("重新读取") { collector.restart() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                 }
             }
             Text(hint)
@@ -328,6 +364,13 @@ struct DouyinListSheet: View {
     }
 
     private var hint: String {
+        if collector.incomplete, let total = collector.total {
+            if collector.loggedIn {
+                return "主页显示 \(total) 个，只读到 \(collector.entries.count) 个。可以点「重新读取」再试，或者直接点「完成」先下载这些。"
+            }
+            return "主页显示 \(total) 个，只读到 \(collector.entries.count) 个：没登录时抖音只给看第一页。"
+                + "点网页右上角「登录」（选「验证码登录」用手机号），登录后点「重新读取」。"
+        }
         if collector.finished { return "点右上角「完成」，回去勾选要下载的视频。" }
         if collector.mode == .scroll {
             return "直接读列表失败了，正在翻网页找链接（可能不全、也可能混进推荐视频）。"
@@ -408,6 +451,18 @@ private struct DouyinListWebView: UIViewRepresentable {
                     collector.receiveAPI(status: -3, body: "", url: "")
                 }
             }
+            // 主页上的作品数、有没有登录
+            if collector.target.kind == .user,
+               let text = try? await view.evaluateJavaScript(
+                   "((document.body && document.body.innerText || '').match(/作品\\s*(\\d+)/) || [])[1] || ''") as? String,
+               let number = Int(text) {
+                collector.setTotal(number)
+            }
+            let cookies = await view.configuration.websiteDataStore.httpCookieStore.allCookies()
+            collector.setLoggedIn(cookies.contains {
+                $0.name == "sessionid" && !$0.value.isEmpty && $0.domain.lowercased().hasSuffix("douyin.com")
+            })
+
             // 一直顺便看看页面上的链接（备用）；只有备用模式才往下翻
             let scroll = active && collector.mode == .scroll
             if let json = try? await view.evaluateJavaScript("\(DouyinList.scrollScript)(\(scroll))") as? String {
