@@ -103,6 +103,13 @@ enum J {
         return nil
     }
 
+    static func double(_ root: Any?, _ path: Any...) -> Double? {
+        let value = path.reduce(root) { partial, key in get(partial, key) }
+        if let n = value as? NSNumber { return n.doubleValue }
+        if let s = value as? String { return Double(s) }
+        return nil
+    }
+
     static func array(_ root: Any?, _ path: Any...) -> [Any] {
         let value = path.reduce(root) { partial, key in get(partial, key) }
         return value as? [Any] ?? []

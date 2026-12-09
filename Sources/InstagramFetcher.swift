@@ -300,6 +300,8 @@ enum InstagramFetcher {
         原链接：https://www.instagram.com/p/\(code)/
         保存时间：\(Web.timestamp())
         """
-        return VideoInfo(title: title, thumbnail: cover, options: options, note: note)
+        var info = VideoInfo(title: title, thumbnail: cover, options: options, note: note)
+        info.key = code
+        return info
     }
 }

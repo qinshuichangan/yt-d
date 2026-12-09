@@ -44,18 +44,6 @@ struct DownloadPickerView: View {
     }
 
     private func reload() {
-        let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let urls = (try? fm.contentsOfDirectory(
-            at: docs,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        func modified(_ url: URL) -> Date {
-            (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-        }
-        files = urls
-            .filter { ["mp4", "m4a", "mov"].contains($0.pathExtension.lowercased()) }
-            .sorted { modified($0) > modified($1) }
+        files = MediaFiles.downloadedFiles()
     }
 }

@@ -54,7 +54,9 @@ extension DouyinFetcher {
                                           kind: .direct(marked, ext: "mp4", headers: headers)))
         }
         guard !options.isEmpty else { throw Failure.noData }
-        return VideoInfo(title: result.title, thumbnail: result.cover, options: options, note: result.note)
+        var info = VideoInfo(title: result.title, thumbnail: result.cover, options: options, note: result.note)
+        info.key = result.id
+        return info
     }
 }
 
@@ -120,7 +122,9 @@ enum TikTokFetcher {
         原链接：\(page.absoluteString)
         保存时间：\(Web.timestamp())
         """
-        return VideoInfo(title: title, thumbnail: Web.url(J.str(video, "cover")), options: options, note: note)
+        var info = VideoInfo(title: title, thumbnail: Web.url(J.str(video, "cover")), options: options, note: note)
+        info.key = id
+        return info
     }
 }
 
@@ -261,8 +265,11 @@ enum BilibiliFetcher {
             parts = PlaylistInfo(id: bvid, title: J.str(data, "title") ?? bvid, items: items, isMix: false,
                                  isBilibiliParts: true)
         }
-        return VideoInfo(title: title, thumbnail: Web.url(J.str(data, "pic")), options: options, note: note,
-                         parts: parts)
+        var info = VideoInfo(title: title, thumbnail: Web.url(J.str(data, "pic")), options: options, note: note,
+                             parts: parts)
+        info.key = "\(bvid)_p\(partNumber)"
+        info.subtitles = { try await Subtitles.bilibiliTracks(bvid: bvid, cid: cid) }
+        return info
     }
 
     private static func height(forQuality quality: Int64) -> Int64 {
@@ -338,7 +345,9 @@ enum XiaohongshuFetcher {
         保存时间：\(Web.timestamp())
         """
         let cover = Web.url(J.str(J.array(note, "imageList").first, "urlDefault"))
-        return VideoInfo(title: title, thumbnail: cover, options: options, note: text)
+        var info = VideoInfo(title: title, thumbnail: cover, options: options, note: text)
+        info.key = id
+        return info
     }
 }
 
@@ -417,7 +426,9 @@ enum TwitterFetcher {
         原链接：https://x.com/i/status/\(id)
         保存时间：\(Web.timestamp())
         """
-        return VideoInfo(title: title, thumbnail: videos.first?.cover, options: options, note: note)
+        var info = VideoInfo(title: title, thumbnail: videos.first?.cover, options: options, note: note)
+        info.key = id
+        return info
     }
 
     /// 地址里的 1280x720 → 720p
@@ -461,11 +472,21 @@ enum GenericFetcher {
         let type = (head.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let finalURL = head.url ?? url
         if type.hasPrefix("video/") || type.hasPrefix("audio/") {
-            let ext = finalURL.pathExtension.isEmpty ? (type.hasPrefix("audio/") ? "m4a" : "mp4") : finalURL.pathExtension
+            // 地址里没有正常的扩展名（例如 .php）时，按文件类型定
+            let ext: String
+            if MediaFiles.isMedia(finalURL) {
+                ext = finalURL.pathExtension.lowercased()
+            } else if type.hasPrefix("audio/") {
+                ext = type.contains("mpeg") ? "mp3" : (type.contains("ogg") ? "ogg" : "m4a")
+            } else {
+                ext = type.contains("webm") ? "webm" : (type.contains("quicktime") ? "mov" : "mp4")
+            }
             let name = finalURL.deletingPathExtension().lastPathComponent
-            return VideoInfo(title: name.isEmpty ? "视频" : name, thumbnail: nil, options: [
+            var info = VideoInfo(title: name.isEmpty ? "视频" : name, thumbnail: nil, options: [
                 DownloadOption(label: "直接下载", detail: "链接本身就是视频文件", kind: .direct(finalURL, ext: ext, headers: [:])),
             ])
+            info.key = url.absoluteString
+            return info
         }
         if type.contains("mpegurl") { throw SiteError.unsupportedStream }
 
@@ -505,11 +526,13 @@ enum GenericFetcher {
         原链接：\(pageURL.absoluteString)
         保存时间：\(Web.timestamp())
         """
-        return VideoInfo(
+        var info = VideoInfo(
             title: title.map(Web.unescapeHTML)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? (pageURL.host ?? "视频"),
             thumbnail: meta("og:image").flatMap { URL(string: Web.unescapeHTML($0), relativeTo: pageURL)?.absoluteURL },
             options: [DownloadOption(label: "网页里的视频", detail: "从网页中找到的视频文件",
                                      kind: .direct(link, ext: ext, headers: ["Referer": pageURL.absoluteString]))],
             note: note)
+        info.key = link.absoluteString
+        return info
     }
 }

@@ -31,8 +31,11 @@ enum ChunkedDownloader {
         case http(Int)
         case incomplete
         case noRangeSupport
+        /// 下载地址过期，重新解析也没拿到新地址
+        case refreshFailed(String)
         var errorDescription: String? {
             switch self {
+            case .refreshFailed(let reason): return "下载地址过期了，重新解析也失败：\(reason)"
             case .http(let code):
                 switch code {
                 case 403: return "网站拒绝了下载（HTTP 403），可能是链接过期了，重新解析再试"
@@ -46,10 +49,17 @@ enum ChunkedDownloader {
         }
     }
 
+    /// 这些状态码一般表示下载地址过期 / 失效，重新解析拿新地址就能接着下
+    static let expiredCodes: Set<Int> = [403, 410]
+
+    /// - Parameter refresh: 下载地址过期（HTTP 403 等）时，重新解析拿新地址。
+    ///   拿到后从断的地方接着下，已经下好的部分不用重下。
+
     static func download(
         from url: URL,
         to destination: URL,
         headers: [String: String] = [:],
+        refresh: (@Sendable () async throws -> URL)? = nil,
         progress: @escaping @Sendable (_ done: Int64, _ total: Int64?) -> Void
     ) async throws {
         let fm = FileManager.default
@@ -67,9 +77,25 @@ enum ChunkedDownloader {
 
         // 第一段：顺便拿到文件总大小和跳转后的真实地址
         let firstLength = parallel ? probeSize : chunkSize
-        let first = try await withRetry {
-            try await connections[0].fetch(url, start: 0, end: firstLength - 1, allowFull: true,
-                                           file: file, counter: counter)
+        let firstConnection = connections[0]
+        func requestFirst(_ target: URL) async throws -> Connection.Result {
+            try await withRetry {
+                try await firstConnection.fetch(target, start: 0, end: firstLength - 1, allowFull: true,
+                                                file: file, counter: counter)
+            }
+        }
+        var startURL = url
+        var first = try await requestFirst(startURL)
+        if expiredCodes.contains(first.status), let refresh {
+            // 解析完放太久（排队等）时地址可能已经失效，重新解析一次
+            AppLog.add("下载地址被拒（HTTP \(first.status)），重新解析拿新地址")
+            do {
+                startURL = try await refresh()
+            } catch {
+                if error is CancellationError { throw error }
+                throw Failure.refreshFailed(ErrorText.describe(error).text)
+            }
+            first = try await requestFirst(startURL)
         }
 
         AppLog.add("请求 \(AppLog.short(url)) → HTTP \(first.status)，类型 \(first.contentType ?? "?")，"
@@ -88,7 +114,8 @@ enum ChunkedDownloader {
             throw Failure.http(first.status)
         }
 
-        let current = first.finalURL ?? url
+        let current = first.finalURL ?? startURL
+        let source = URLSource(current, refresher: refresh)
 
         guard let total = first.total else {
             // 不知道总大小：只能一段一段往下要，直到拿到的比要的少
@@ -130,7 +157,7 @@ enum ChunkedDownloader {
             for connection in workers {
                 group.addTask {
                     while let piece = queue.next() {
-                        try await downloadRange(connection, url: current, start: piece.0, end: piece.1,
+                        try await downloadRange(connection, source: source, start: piece.0, end: piece.1,
                                                 file: file, counter: counter)
                     }
                 }
@@ -145,17 +172,23 @@ enum ChunkedDownloader {
     // MARK: 下载一段（失败自动重试，断了就从断的地方接着下）
 
     private static func downloadRange(
-        _ connection: Connection, url: URL, start: Int64, end: Int64,
+        _ connection: Connection, source: URLSource, start: Int64, end: Int64,
         file: SharedFile, counter: ProgressCounter
     ) async throws {
         var position = start
         var failures = 0
         while position <= end {
             try Task.checkCancellation()
+            let (url, generation) = await source.snapshot()
             do {
                 let result = try await connection.fetch(url, start: position, end: end, allowFull: false,
                                                         file: file, counter: counter)
                 if result.status == 200 { throw Failure.noRangeSupport }
+                if expiredCodes.contains(result.status) {
+                    // 地址过期：拿新地址后从 position 接着下（几条连接同时遇到时只解析一次）
+                    _ = try await source.refresh(seen: generation, status: result.status)
+                    continue
+                }
                 guard result.status == 206 else { throw Failure.http(result.status) }
                 guard result.received > 0 else { throw Failure.incomplete }
                 position += result.received
@@ -168,7 +201,13 @@ enum ChunkedDownloader {
                 try await Task.sleep(nanoseconds: 500_000_000)
             } catch {
                 if error is CancellationError { throw error }
-                if let failure = error as? Failure, case .noRangeSupport = failure { throw error }
+                if let failure = error as? Failure {
+                    switch failure {
+                    case .noRangeSupport, .refreshFailed: throw error
+                    case .http(let code) where expiredCodes.contains(code): throw error
+                    default: break
+                    }
+                }
                 AppLog.add("分段 \(position)-\(end) 失败：\(AppLog.describe(error))")
                 failures += 1
                 if failures > maxRetries { throw error }
@@ -216,6 +255,51 @@ enum ChunkedDownloader {
                 if failures > maxRetries { throw underlying }
                 try await Task.sleep(nanoseconds: UInt64(failures) * 700_000_000)
             }
+        }
+    }
+}
+
+// MARK: - 当前的下载地址（过期时换新）
+
+/// 几条连接共用的下载地址。某条连接发现地址过期时重新解析一次，
+/// 其他连接同时遇到的话就等这一次的结果，不会重复解析。
+private actor URLSource {
+    static let maxRefreshes = 2
+    private var url: URL
+    private var generation = 0
+    private var refreshes = 0
+    private var pending: Task<URL, Error>?
+    private let refresher: (@Sendable () async throws -> URL)?
+
+    init(_ url: URL, refresher: (@Sendable () async throws -> URL)?) {
+        self.url = url
+        self.refresher = refresher
+    }
+
+    func snapshot() -> (URL, Int) { (url, generation) }
+
+    /// seen：调用方用的是第几版地址；已经有人换过了就直接返回新的
+    func refresh(seen: Int, status: Int) async throws -> URL {
+        if seen != generation { return url }
+        if let pending { return try await pending.value }
+        guard let refresher, refreshes < Self.maxRefreshes else {
+            throw ChunkedDownloader.Failure.http(status)
+        }
+        refreshes += 1
+        AppLog.add("下载中地址失效（HTTP \(status)），重新解析拿新地址（第 \(refreshes) 次）")
+        let task = Task { try await refresher() }
+        pending = task
+        do {
+            let fresh = try await task.value
+            url = fresh
+            generation += 1
+            pending = nil
+            AppLog.add("拿到新地址，从断的地方接着下")
+            return fresh
+        } catch {
+            pending = nil
+            if error is CancellationError { throw error }
+            throw ChunkedDownloader.Failure.refreshFailed(ErrorText.describe(error).text)
         }
     }
 }

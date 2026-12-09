@@ -13,6 +13,9 @@ struct DownloaderView: View {
     @AppStorage(DownloadManager.autoReadClipboardKey) private var autoReadClipboard = false
     @AppStorage(DownloadManager.queueModeKey) private var queueMode = false
     @AppStorage(ChunkedDownloader.threadsKey) private var threads = ChunkedDownloader.threadCount
+    @AppStorage(Subtitles.autoKey) private var autoSubtitles = false
+    @AppStorage(DownloadHistory.skipDuplicatesKey) private var skipDuplicates = true
+    @State private var showAllSubtitles = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var lastPasteboardChange = -1
     @State private var showPlaylistItems = true
@@ -39,6 +42,9 @@ struct DownloaderView: View {
                 if let info = manager.info {
                     infoSection(info)
                     optionsSection(info)
+                    if info.subtitles != nil {
+                        subtitleSection(info)
+                    }
                 }
 
                 if manager.isDownloading {
@@ -47,6 +53,10 @@ struct DownloaderView: View {
 
                 if let url = manager.finishedURL {
                     finishedSection(url)
+                }
+
+                if let url = manager.duplicateURL {
+                    duplicateSection(url)
                 }
 
                 if let message = manager.batchMessage {
@@ -112,6 +122,8 @@ struct DownloaderView: View {
                             Text(quality.rawValue).tag(quality)
                         }
                     }
+                    Toggle("自动下载时跳过已经下载过的", isOn: $skipDuplicates)
+                    Toggle("下载视频时同时下载字幕（日语优先）", isOn: $autoSubtitles)
                     Toggle("下载完成后自动保存到相册", isOn: $autoSavePhotos)
                     Toggle("下载完成后自动复制到剪贴板", isOn: $autoCopy)
                     VStack(alignment: .leading, spacing: 6) {
@@ -140,11 +152,12 @@ struct DownloaderView: View {
                 } header: {
                     Text("设置")
                 } footer: {
-                    Text("登录网站：小红书在海外经常要求登录；B站登录后能下 1080p；Instagram 不登录经常读不到视频。\n队列模式：正在下载时，新的链接（自动读取剪贴板、粘贴、分享菜单）会排队，下完一个自动开始下一个；队列里的都会自动下载（YouTube 用默认画质，其他网站用第一个选项）。建议同时打开「自动读取剪贴板里的链接」，这样复制完链接回到 App 就会自动加进队列。\n自动读取剪贴板：打开 App 时，如果剪贴板里是 YouTube、抖音、TikTok、B站、小红书、X、Instagram 的链接，就自动填进来。iOS 每次会问「允许粘贴吗」，不想被问可以去 设置 → 视频工具 → 从其他 App 粘贴 → 允许。\n自动下载：点「粘贴」或从分享菜单打开后，直接下载单个视频（YouTube 按默认画质，其他网站下载第一个选项，一般是无水印原画）。播放列表仍会先列出来让你勾选。\n自动保存到相册：音频文件不会存进相册。\n下载线程数：大于 1 时同时开多条连接分段下载，抖音等单条连接被限速时会快很多。一般 4～16 就够了，开太多可能被服务器拒绝、也更费电；出现下载失败就调小再试（1 = 单线程）。")
+                    Text("登录网站：小红书在海外经常要求登录；B站登录后能下 1080p；Instagram 不登录经常读不到视频。\n队列模式：正在下载时，新的链接（自动读取剪贴板、粘贴、分享菜单）会排队，下完一个自动开始下一个；队列里的都会自动下载（YouTube 用默认画质，其他网站用第一个选项）。建议同时打开「自动读取剪贴板里的链接」，这样复制完链接回到 App 就会自动加进队列。\n自动读取剪贴板：打开 App 时，如果剪贴板里是 YouTube、抖音、TikTok、B站、小红书、X、Instagram 的链接，就自动填进来。iOS 每次会问「允许粘贴吗」，不想被问可以去 设置 → 视频工具 → 从其他 App 粘贴 → 允许。\n自动下载：点「粘贴」或从分享菜单打开后，直接下载单个视频（YouTube 按默认画质，其他网站下载第一个选项，一般是无水印原画）。播放列表仍会先列出来让你勾选。\n跳过已经下载过的：自动下载、队列里遇到之前下过（文件还在「已下载」里）的视频就不再下载；手动点格式还是会下载。播放列表里下载过的默认不勾选。\n同时下载字幕：YouTube、B站（要登录）的视频下载完后，自动存一份 srt 字幕，和视频同名，顺序是日语 > 中文 > 英语 > 其他；也可以在「字幕」里手动选。\n自动保存到相册：音频文件不会存进相册。\n下载线程数：大于 1 时同时开多条连接分段下载，抖音等单条连接被限速时会快很多。一般 4～16 就够了，开太多可能被服务器拒绝、也更费电；出现下载失败就调小再试（1 = 单线程）。")
                 }
             }
             .navigationTitle("下载")
             .onAppear(perform: consumePendingLink)
+            .onAppear { manager.resumeRestoredQueue() }
             .onChange(of: router.pendingLink) { _ in consumePendingLink() }
             .onAppear(perform: checkClipboard)
             .onChange(of: scenePhase) { phase in
@@ -376,11 +389,16 @@ struct DownloaderView: View {
                                   ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(manager.selectedIDs.contains(item.videoID)
                                                  ? Color.accentColor : Color.secondary)
-                            Text("\(index + 1). \(item.title)")
-                                .font(.callout)
-                                .foregroundStyle(.primary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(index + 1). \(item.title)")
+                                    .font(.callout)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                if manager.isDownloaded(item) {
+                                    Text("已下载过").font(.caption2).foregroundStyle(.orange)
+                                }
+                            }
                         }
                     }
                     // 下载中也能勾选（只有「下载选中的」按钮要等下载结束）
@@ -405,7 +423,9 @@ struct DownloaderView: View {
         } header: {
             Text(playlist.isBilibiliParts ? "分P 批量下载" : "播放列表")
         } footer: {
-            Text("会一个接一个依次下载，切到后台也会继续。失败的会先跳过，最后可以重试。")
+            let downloaded = manager.downloadedCount
+            Text("会一个接一个依次下载，切到后台也会继续。失败的会先跳过，最后可以重试。"
+                 + (downloaded > 0 ? "\n其中 \(downloaded) 个之前下载过，默认没有勾选。" : ""))
         }
     }
 
@@ -423,6 +443,101 @@ struct DownloaderView: View {
                 .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 8, trailing: 16))
             }
             Text(info.title).font(.headline)
+            if let hit = manager.duplicate, manager.duplicateURL == nil {
+                NavigationLink {
+                    PlayerView(url: hit.file)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Label("之前下载过（\(DownloadHistory.dateText(hit.date))）", systemImage: "clock.arrow.circlepath")
+                            .foregroundStyle(.orange)
+                        Text(hit.file.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: 字幕
+
+    private func subtitleSection(_ info: VideoInfo) -> some View {
+        Section {
+            switch manager.subtitleState {
+            case .unavailable:
+                EmptyView()
+            case .loading:
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("正在找字幕…").foregroundStyle(.secondary)
+                }
+            case .none:
+                Text(Self.noSubtitleText(info)).font(.callout).foregroundStyle(.secondary)
+            case .failed(let reason):
+                Text("没能读到字幕列表：\(reason)").font(.callout).foregroundStyle(.red)
+            case .loaded:
+                let tracks = manager.subtitleTracks
+                let shown = showAllSubtitles ? tracks : Array(tracks.prefix(4))
+                ForEach(shown) { track in
+                    Button {
+                        manager.saveSubtitle(track)
+                    } label: {
+                        HStack {
+                            Text(track.name).foregroundStyle(.primary)
+                            Spacer()
+                            if manager.savingSubtitle == track.id {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.down.doc").foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .disabled(manager.savingSubtitle != nil)
+                }
+                if tracks.count > 4 {
+                    Button(showAllSubtitles ? "收起" : "显示全部 \(tracks.count) 条") {
+                        withAnimation { showAllSubtitles.toggle() }
+                    }
+                    .font(.callout)
+                }
+            }
+            if let message = manager.subtitleMessage {
+                Text(message).font(.callout)
+                    .foregroundStyle(manager.savedSubtitle == nil ? Color.red : Color.primary)
+            }
+            if let file = manager.savedSubtitle {
+                ShareLink(item: file) {
+                    Label("分享这个字幕文件", systemImage: "square.and.arrow.up")
+                }
+            }
+        } header: {
+            Text("字幕（存成 srt）")
+        } footer: {
+            Text("点一条就保存，文件名和视频一样（例如「视频名.ja.srt」），在「已下载」的播放页和「文件」App 里都能找到。日语排在最前面。")
+        }
+    }
+
+    private static func noSubtitleText(_ info: VideoInfo) -> String {
+        if case .site(.bilibili, _)? = info.source, !WebLogin.isLoggedIn(.bilibili) {
+            return "没有找到字幕。B站的字幕一般要登录后才看得到，可以在下面「登录网站」登录 B站 再试。"
+        }
+        return "这个视频没有字幕"
+    }
+
+    // MARK: 下载过的
+
+    private func duplicateSection(_ url: URL) -> some View {
+        Section {
+            Label("之前下载过，这次没有重复下载", systemImage: "clock.arrow.circlepath")
+                .foregroundStyle(.orange)
+            NavigationLink {
+                PlayerView(url: url)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("打开已下载的文件")
+                    Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+        } footer: {
+            Text("想再下一份的话，点上面「选择格式」里的选项就行。不想自动跳过可以在设置里关掉「自动下载时跳过已经下载过的」。")
         }
     }
 
@@ -474,7 +589,7 @@ struct DownloaderView: View {
                 .foregroundStyle(.green)
             Text(url.lastPathComponent).font(.caption).foregroundStyle(.secondary)
 
-            if url.pathExtension.lowercased() != "m4a" {
+            if !MediaFiles.isAudio(url) {
                 Button {
                     Task { photoMessage = await PhotoSaver.save(url) }
                 } label: {

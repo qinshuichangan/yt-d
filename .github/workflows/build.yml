@@ -39,7 +39,13 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tee build.log
+
+      # 编译失败时把错误列成注释，在 Actions 页面上直接能看到
+      - name: Show compile errors
+        if: failure()
+        run: |
+          grep -E "error:" build.log | sed -E 's#^.*/Sources/#Sources/#' | sort -u | head -60 | sed 's/^/::error::/' || true
 
       - name: Package IPA
         run: |

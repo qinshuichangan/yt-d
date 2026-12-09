@@ -9,6 +9,8 @@ struct LibraryView: View {
     @State private var showExporter = false
     @State private var busyText: String?
     @State private var message: String?
+    /// 带字幕文件的视频
+    @State private var subtitled: Set<URL> = []
 
     private var isSelecting: Bool { editMode.isEditing }
     /// 按列表顺序排好的选中文件
@@ -29,7 +31,14 @@ struct LibraryView: View {
                             .frame(width: 24)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(url.deletingPathExtension().lastPathComponent).lineLimit(2)
-                            Text(Self.sizeText(url)).font(.caption).foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                Text(Self.sizeText(url))
+                                if subtitled.contains(url) {
+                                    Label("字幕", systemImage: "captions.bubble").labelStyle(.titleAndIcon)
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -78,7 +87,7 @@ struct LibraryView: View {
                             titleVisibility: .visible) {
             Button("删除", role: .destructive) { delete(selectedFiles) }
         } message: {
-            Text("同名的作品说明（.txt）也会一起删除，删除后不能恢复。")
+            Text("同名的作品说明（.txt）和字幕（.srt）也会一起删除，删除后不能恢复。")
         }
         .sheet(isPresented: $showExporter) {
             FileExporter(urls: selectedFiles) { count in
@@ -122,9 +131,11 @@ struct LibraryView: View {
     private func delete(_ urls: [URL]) {
         let fm = FileManager.default
         for url in urls {
+            // 一起删掉同名的作品说明和字幕
+            for companion in MediaFiles.companions(of: url) {
+                try? fm.removeItem(at: companion)
+            }
             try? fm.removeItem(at: url)
-            // 一起删掉同名的作品说明
-            try? fm.removeItem(at: url.deletingPathExtension().appendingPathExtension("txt"))
         }
         selected.subtract(urls)
         reload()
@@ -154,24 +165,12 @@ struct LibraryView: View {
     }
 
     private func reload() {
-        let fm = FileManager.default
-        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let urls = (try? fm.contentsOfDirectory(
-            at: docs,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
-        files = urls
-            .filter { ["mp4", "m4a", "mov"].contains($0.pathExtension.lowercased()) }
-            .sorted { Self.modified($0) > Self.modified($1) }
+        files = MediaFiles.downloadedFiles()
+        subtitled = Set(files.filter { !MediaFiles.subtitles(of: $0).isEmpty })
     }
 
     static func isAudio(_ url: URL) -> Bool {
-        url.pathExtension.lowercased() == "m4a"
-    }
-
-    private static func modified(_ url: URL) -> Date {
-        (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+        MediaFiles.isAudio(url)
     }
 
     private static func sizeText(_ url: URL) -> String {
@@ -185,6 +184,7 @@ struct PlayerView: View {
     @EnvironmentObject private var router: AppRouter
     @State private var player: AVPlayer?
     @State private var message: String?
+    @State private var companions: [URL] = []
 
     var body: some View {
         VStack(spacing: 12) {
@@ -194,6 +194,20 @@ struct PlayerView: View {
             }
             if let message {
                 Text(message).font(.callout).padding(.horizontal)
+            }
+            if !companions.isEmpty {
+                // 一起保存的字幕、作品说明
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(companions, id: \.self) { file in
+                        ShareLink(item: file) {
+                            Label(Self.companionTitle(file, of: url),
+                                  systemImage: file.pathExtension.lowercased() == "srt" ? "captions.bubble" : "doc.text")
+                                .font(.callout)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal)
             }
             Spacer(minLength: 0)
         }
@@ -230,8 +244,20 @@ struct PlayerView: View {
             let p = AVPlayer(url: url)
             player = p
             p.play()
+            companions = MediaFiles.companions(of: url)
         }
         .onDisappear { player?.pause() }
+    }
+}
+
+extension PlayerView {
+    /// 「分享字幕（ja）.srt」「分享作品说明（.txt）」
+    static func companionTitle(_ file: URL, of media: URL) -> String {
+        if file.pathExtension.lowercased() == "txt" { return "分享作品说明（.txt）" }
+        let base = media.deletingPathExtension().lastPathComponent
+        let name = file.deletingPathExtension().lastPathComponent
+        let tag = name.count > base.count ? String(name.dropFirst(base.count + 1)) : ""
+        return "分享字幕" + (tag.isEmpty ? "" : "（\(tag)）") + " .srt"
     }
 }
 

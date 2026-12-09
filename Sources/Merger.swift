@@ -23,9 +23,12 @@ enum Merger {
         var audioEnd: CMTime = .zero
         var videoDone = false
         var audioDone = false
+        var lastReport: TimeInterval = 0
     }
 
-    static func merge(video: URL, audio: URL, output: URL) async throws {
+    /// - Parameter progress: 合并进度（0～1），按已经写进去的画面时长算，最多每 0.3 秒报告一次
+    static func merge(video: URL, audio: URL, output: URL,
+                      progress: (@Sendable (Double) -> Void)? = nil) async throws {
         let videoAsset = AVURLAsset(url: video)
         let audioAsset = AVURLAsset(url: audio)
 
@@ -38,6 +41,7 @@ enum Merger {
         let transform = try await videoTrack.load(.preferredTransform)
         let fps = try await videoTrack.load(.nominalFrameRate)
         let frameDuration = CMTime(seconds: 1.0 / Double(fps > 1 ? fps : 30), preferredTimescale: 600_000)
+        let totalSeconds = (try? await videoAsset.load(.duration).seconds) ?? 0
 
         // 读取（不解码）
         let videoReader = try AVAssetReader(asset: videoAsset)
@@ -99,7 +103,11 @@ enum Merger {
                     if let end = endTime(of: fixed) {
                         state.lock.lock()
                         if end > state.videoEnd { state.videoEnd = end }
+                        let now = ProcessInfo.processInfo.systemUptime
+                        let shouldReport = progress != nil && totalSeconds > 0 && now - state.lastReport >= 0.3
+                        if shouldReport { state.lastReport = now }
                         state.lock.unlock()
+                        if shouldReport { progress?(min(1, max(0, end.seconds / totalSeconds))) }
                     }
                 }
             }
