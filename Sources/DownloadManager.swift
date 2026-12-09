@@ -109,6 +109,8 @@ final class DownloadManager: ObservableObject {
     @Published var subtitleMessage: String?
     @Published var savedSubtitle: URL?
     private var subtitleTask: Task<Void, Never>?
+    /// 抖音合集 / 主页：要打开网页读取列表
+    @Published var douyinListTarget: DouyinList.Target?
 
     static let autoDownloadKey = "autoDownload"
     static let autoSavePhotosKey = "autoSaveToPhotos"
@@ -427,6 +429,16 @@ final class DownloadManager: ObservableObject {
     private func fetchSite(_ site: Site, _ url: URL, autoDownload: Bool) {
         task = Task {
             do {
+                if site == .douyin, let target = await DouyinList.target(for: url) {
+                    if Task.isCancelled { return }
+                    AppLog.add("识别为\(target.kind.label)：\(target.page.absoluteString)")
+                    if currentJob != nil {
+                        throw AppError("\(target.kind.label)不能放进队列，请关掉队列模式后单独粘贴")
+                    }
+                    phase = .idle
+                    douyinListTarget = target
+                    return
+                }
                 var loaded = try await site.fetch(url)
                 loaded.source = .site(site, url)
                 if Task.isCancelled { return }
@@ -449,6 +461,16 @@ final class DownloadManager: ObservableObject {
                 phase = .failed("解析失败（\(site.rawValue)）：\(ErrorText.describe(error).text)")
             }
         }
+    }
+
+    /// 抖音合集 / 主页的网页读完了（nil 表示取消）
+    func useDouyinList(_ list: PlaylistInfo?) {
+        douyinListTarget = nil
+        guard let list, !list.items.isEmpty else { return }
+        AppLog.add("抖音列表：\(list.title)，\(list.items.count) 个视频")
+        playlist = list
+        selectedIDs = defaultSelection(list)  // 默认选没下载过的
+        phase = .ready
     }
 
     // MARK: 下载单个视频
@@ -544,7 +566,8 @@ final class DownloadManager: ObservableObject {
 
     /// 只重新下载上次失败的视频
     func retryFailed(_ quality: Quality) {
-        runBatch(failedDownloads.filter(\.retryable).map(\.item), quality: quality)
+        // 抖音合集 / 主页只有无水印原画一种
+        runBatch(failedDownloads.filter(\.retryable).map(\.item), quality: playlist?.sourceLabel == nil ? quality : .best)
     }
 
     private func runBatch(_ items: [PlaylistItem], quality: Quality) {
@@ -576,6 +599,8 @@ final class DownloadManager: ObservableObject {
                     if let pageURL = item.pageURL {
                         // B站分P 等：先解析这一项自己的页面
                         guard let site = Site.detect(pageURL) else { throw AppError("不支持的链接") }
+                        // 抖音连续请求太快容易被限制，每个之间稍等一下
+                        if site == .douyin && index > 0 { try await Task.sleep(nanoseconds: 800_000_000) }
                         var loaded = try await site.fetch(pageURL)
                         loaded.source = .site(site, pageURL)
                         guard let option = Self.pickSiteOption(quality, from: loaded.options) else {

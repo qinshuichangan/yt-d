@@ -16,6 +16,8 @@ struct PlaylistInfo {
     let isMix: Bool
     /// 是 B站分P 列表
     var isBilibiliParts = false
+    /// 抖音合集 / 主页等：列表下面显示的说明（有它时不显示画质选择）
+    var sourceLabel: String? = nil
 }
 
 /// 读取播放列表里的视频 ID 和标题（通过 YouTube 网页版用的内部接口）。

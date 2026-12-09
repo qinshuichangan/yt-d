@@ -163,6 +163,11 @@ struct DownloaderView: View {
             .onChange(of: scenePhase) { phase in
                 if phase == .active { checkClipboard() }
             }
+            .sheet(item: $manager.douyinListTarget) { target in
+                DouyinListSheet(target: target) { list in
+                    manager.useDouyinList(list)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink {
@@ -366,7 +371,8 @@ struct DownloaderView: View {
                 Text(playlist.title).font(.headline)
                 Text(playlist.isBilibiliParts
                      ? "共 \(playlist.items.count) P（上面的格式只下载当前这一 P）"
-                     : "\(playlist.items.count) 个视频" + (playlist.isMix ? "（YouTube 自动合辑）" : ""))
+                     : "\(playlist.items.count) 个视频" + (playlist.isMix ? "（YouTube 自动合辑）" : "")
+                       + (playlist.sourceLabel.map { " · \($0)" } ?? ""))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -407,21 +413,24 @@ struct DownloaderView: View {
                 Text("选择要下载的视频（已选 \(manager.selectedIDs.count)/\(playlist.items.count)）")
             }
 
-            Picker("画质", selection: $playlistQuality) {
-                ForEach(DownloadManager.Quality.allCases) { quality in
-                    Text(quality.rawValue).tag(quality)
+            if playlist.sourceLabel == nil {
+                Picker("画质", selection: $playlistQuality) {
+                    ForEach(DownloadManager.Quality.allCases) { quality in
+                        Text(quality.rawValue).tag(quality)
+                    }
                 }
             }
 
             Button {
                 photoMessage = nil
-                manager.downloadPlaylist(playlistQuality)
+                // 抖音只有无水印原画一种，固定用最高画质
+                manager.downloadPlaylist(playlist.sourceLabel == nil ? playlistQuality : .best)
             } label: {
                 Label("下载选中的（\(manager.selectedIDs.count) 个）", systemImage: "square.and.arrow.down.on.square")
             }
             .disabled(manager.isBusy || manager.selectedIDs.isEmpty)
         } header: {
-            Text(playlist.isBilibiliParts ? "分P 批量下载" : "播放列表")
+            Text(playlist.isBilibiliParts ? "分P 批量下载" : (playlist.sourceLabel != nil ? "批量下载" : "播放列表"))
         } footer: {
             let downloaded = manager.downloadedCount
             Text("会一个接一个依次下载，切到后台也会继续。失败的会先跳过，最后可以重试。"

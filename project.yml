@@ -63,8 +63,8 @@ targets:
         CFBundleDisplayName: 视频工具
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans]
-        CFBundleShortVersionString: "2.78"
-        CFBundleVersion: "25"
+        CFBundleShortVersionString: "2.88"
+        CFBundleVersion: "26"
         UILaunchScreen: {}
         CFBundleURLTypes:
           - CFBundleURLName: com.example.ytdownloader
